@@ -227,24 +227,39 @@ function! FuzzyCompletion(findstart, base)
     return g:FuzzyCompletionResult
 endfunction
 
+function! InitDbext() abort
+  if !exists('s:dbext_initialized')
+    call RunSzPyfile('dbext.py')
+    py3 dbext = Dbext()
+    let s:dbext_initialized = 1
+    augroup VinjaDatabaseConnections
+      autocmd!
+      autocmd BufWipeout * py3 dbext.close_buffer(vim.eval('expand("<abuf>")'))
+      autocmd VimLeavePre * py3 dbext.close_all()
+    augroup END
+  endif
+endfunction
+
 function! Dbext()
-  call RunSzPyfile("dbext.py")
-  set filetype=sql
-  set omnifunc=SzDbextCompletion
+  call InitDbext()
+  if bufname('%') == '' && &l:buftype == ''
+    call SetVinjaBuf()
+  endif
+  call SetupDbextBuffer()
+  py3 Dbext.runApp()
+endfunction
+
+function! SetupDbextBuffer() abort
+  setlocal filetype=sql
+  setlocal omnifunc=SzDbextCompletion
 
   if exists("*SuperTabSetDefaultCompletionType")
     call SuperTabSetDefaultCompletionType("<c-x><c-o>")
   endif
 
-  let l:bufname = bufname("%")    
-  if l:bufname == "" 
-    call SetVinjaBuf()
-  endif    
-
   setlocal nobuflisted
   "setlocal ignorecase
   call SetTabPageName("Dbext")
-  py3 Dbext.runApp()
 
   vmap <buffer><silent>,,  :py3 dbext.queryVisualSQL()<cr>
   vmap <buffer><silent>,j  :py3 dbext.queryVisualSQLToJson()<cr>
@@ -262,6 +277,34 @@ function! Dbext()
 endfunction
 
 
+
+function! DbTree() abort
+  call InitDbext()
+  py3 import dbtree
+  py3 dbtree.toggle(dbext, os.path.join(VinjaConf.getDataHome(), 'db.conf'))
+endfunction
+
+function! SetupDbTreeMappings() abort
+  nnoremap <silent><buffer> <CR> :py3 dbtree.action('open_selected')<CR>
+  nnoremap <silent><buffer> o :py3 dbtree.action('open_selected')<CR>
+  nnoremap <silent><buffer> <2-LeftMouse> :py3 dbtree.action('open_selected')<CR>
+  nnoremap <silent><buffer> c :py3 dbtree.action('bind')<CR>
+  nnoremap <silent><buffer> p :py3 dbtree.action('preview')<CR>
+  nnoremap <silent><buffer> d :py3 dbtree.action('describe')<CR>
+  nnoremap <silent><buffer> r :py3 dbtree.action('refresh')<CR>
+  nnoremap <silent><buffer> u :py3 dbtree.action('parent')<CR>
+  nnoremap <silent><buffer> x :py3 dbtree.action('collapse')<CR>
+  nnoremap <silent><buffer> <C-j> :py3 dbtree.action('next')<CR>
+  nnoremap <silent><buffer> <C-k> :py3 dbtree.action('previous')<CR>
+  nnoremap <silent><buffer> y :py3 dbtree.action('yank')<CR>
+  nnoremap <silent><buffer> q :close<CR>
+  nnoremap <silent><buffer> ? :echo 'DbTree: Enter/o expand or prepare SQL; c bind database; p preview 100 rows; d describe; r refresh (root reloads db.conf); u/x parent/collapse; Ctrl-j/k siblings; y yank; q close'<CR>
+endfunction
+
+augroup VinjaDatabaseTree
+  autocmd!
+  autocmd TabClosed * py3 dbtree.prune() if 'dbtree' in globals() else None
+augroup END
 
 function CustomSub(exp,method)
   py3 MiscUtil.transform(vim.eval("a:exp"), vim.eval("a:method"))
@@ -613,6 +656,7 @@ command! -nargs=0 Jdext       :call Jdext()
 "select project to open in jde.
 command! -nargs=0 Jdesp       :call Jdesp()
 command! -nargs=0 Dbext       :call Dbext()
+command! -nargs=0 DbTree      :call DbTree()
 
 
 command! -nargs=? -complete=dir ProjectTree  :call ProjectTree(<f-args>)

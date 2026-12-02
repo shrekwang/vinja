@@ -8,8 +8,85 @@ import json
 
 conn_pool = {}
 conn_profiles = {}
+bound_profiles = {}
 
 MAX_ROW_COUNT = 5000
+
+
+def splitStatements(sql, server_type="sqlite"):
+    statements = []
+    start = index = 0
+    quote = None
+    backslash = False
+    block_depth = 0
+    line_comment = False
+    has_code = False
+    mysql = server_type == "mysql"
+    postgres = server_type == "postgresql"
+    nested_comments = server_type in ("postgresql", "mssql")
+    quotes = "'\"" + ("`" if server_type in ("mysql", "sqlite") else "")
+    quotes += "[" if server_type in ("sqlite", "mssql") else ""
+    while index < len(sql):
+        char = sql[index]
+        pair = sql[index:index + 2]
+        if line_comment:
+            if char in "\r\n":
+                line_comment = False
+        elif block_depth:
+            if pair == "/*" and nested_comments:
+                block_depth += 1
+                index += 1
+            elif pair == "*/":
+                block_depth -= 1
+                index += 1
+        elif quote:
+            if backslash and char == "\\":
+                index += 1
+            elif sql.startswith(quote, index):
+                index += len(quote) - 1
+                doubled = len(quote) == 1 and not (quote == "]" and server_type == "sqlite")
+                if doubled and sql[index + 1:index + 2] == quote:
+                    index += 1
+                else:
+                    quote = None
+        elif (pair == "--" and (not mysql or index + 2 == len(sql)
+                                or sql[index + 2].isspace() or ord(sql[index + 2]) < 32)):
+            line_comment = True
+            index += 1
+        elif mysql and char == "#":
+            line_comment = True
+        elif pair == "/*":
+            block_depth = 1
+            if mysql and sql[index:index + 3] == "/*!":
+                has_code = True
+            index += 1
+        elif char == ";":
+            if has_code:
+                statements.append(sql[start:index].strip())
+            start = index + 1
+            has_code = False
+        else:
+            if mysql and not has_code and re.match(r"DELIMITER\b", sql[index:], re.IGNORECASE):
+                raise ValueError("DELIMITER directives are not supported; execute one statement at a time.")
+            if not char.isspace():
+                has_code = True
+            if char in quotes:
+                quote = "]" if char == "[" else char
+                escape_string = (postgres and char == "'" and index > 0
+                                 and sql[index - 1] in "eE"
+                                 and (index == 1 or not re.match(r"[\w$]", sql[index - 2])))
+                backslash = (mysql and char in "'\"") or escape_string
+            elif postgres and char == "$" and (index == 0 or not re.match(r"[\w$]", sql[index - 1])):
+                match = re.match(r"\$(?:[A-Za-z_][A-Za-z_0-9]*)?\$", sql[index:])
+                if match:
+                    quote = match.group()
+                    backslash = False
+                    index += len(quote) - 1
+        index += 1
+    if has_code:
+        statements.append(sql[start:].strip())
+    return statements
+
 
 class QueryUtil(object):
 
@@ -68,6 +145,15 @@ class QueryUtil(object):
                 ORDER BY name
             """)
             return [row[0] for row in rows] if columns else []
+        if profile and profile["servertype"] == "sqlite":
+            return SzDbCompletion.getTableList("main")
+        if profile and profile["servertype"] == "mysql":
+            columns, rows = QueryUtil.queryTablesByName("")
+            names = [row[0] for row in rows] if columns else []
+            columns, rows = dbext.query("SHOW DATABASES")
+            if columns:
+                names.extend(row[0] for row in rows)
+            return ['`' + name.replace('`', '``') + '`' for name in names]
         name = ""
         columns , result = QueryUtil.queryTablesByName(name)
         tableList = []
@@ -97,8 +183,9 @@ class QueryUtil(object):
                 INFORMATION_SCHEMA.TABLES where table_name like '%%%s%%' order by table_name """
             sql = sql % name
         elif server_type == "mysql":
-            sql = """ SELECT table_name FROM INFORMATION_SCHEMA.TABLES
-            where table_name like '%%%s%%' and table_schema='%s' """ % (name, dbext.dbname)
+            return dbext.query(""" SELECT table_name FROM INFORMATION_SCHEMA.TABLES
+                WHERE table_name LIKE %s AND table_schema = COALESCE(%s, DATABASE()) """,
+                params=("%" + name + "%", db_profile.get("database")))
         elif server_type == "postgresql":
             return dbext.query("""
                 SELECT quote_ident(table_schema) || '.' || quote_ident(table_name) AS table_name
@@ -109,8 +196,9 @@ class QueryUtil(object):
                 ORDER BY table_schema, table_name
             """, params=("%" + name + "%",))
         elif server_type == "sqlite":
-            sql = """ SELECT name AS table_name FROM sqlite_master
-                WHERE type = 'table' AND name LIKE '%%%s%%' ORDER BY name """ % name.replace("'", "''")
+            return dbext.query(""" SELECT name AS table_name FROM sqlite_master
+                WHERE type = 'table' AND name LIKE ? ORDER BY name """,
+                params=("%" + name + "%",))
 
         columns,result = dbext.query(sql)
         return columns, result
@@ -242,18 +330,23 @@ class Dbext(object):
 
     @staticmethod 
     def runApp():
-        global dbext
-        dbext = Dbext()
         dbext.promptDbOption()
 
     @staticmethod
+    def outputKey():
+        if vim.eval("get(b:, 'vinja_dbtree_query', 0)") == "1":
+            import dbtree
+            return "_tree_" + dbtree.tab_id()
+        return vim.eval("bufnr('%')")
+
+    @staticmethod
     def getOutputBuffer():
-        bufnum= vim.eval("bufnr('%')")
+        bufnum = Dbext.outputKey()
         bufname = "VinjaView_dbext%s" %(bufnum)
         dbext_output_buffer = None
         Dbext.createDbOutputBuffer(bufnum)
         for buffer in vim.buffers:
-            if buffer.name and buffer.name.find(bufname) > -1 :
+            if buffer.name and os.path.basename(buffer.name) == bufname:
                 dbext_output_buffer = buffer
                 break
         return dbext_output_buffer
@@ -269,6 +362,35 @@ class Dbext(object):
 
     def __init__(self):
         self.dbname="none"
+
+    def bindProfile(self, profile):
+        profile = dict(profile)
+        bufnum = str(vim.eval("bufnr('%')"))
+        self.close_buffer(bufnum)
+        bound_profiles[bufnum] = profile
+        vim.command("unlet! b:connection_parameter b:profile_index")
+        self.renderStatusLine(profile)
+
+    def close_buffer(self, bufnum):
+        bufnum = str(bufnum)
+        conn = conn_pool.pop(bufnum, None)
+        conn_profiles.pop(bufnum, None)
+        bound_profiles.pop(bufnum, None)
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                logging.warning("Could not close database connection for buffer %s", bufnum)
+
+    def close_all(self):
+        for bufnum in set(conn_pool) | set(conn_profiles) | set(bound_profiles):
+            self.close_buffer(bufnum)
+
+    def showQuery(self, sql, params=None):
+        columns, result = self.query(sql, params=params)
+        if columns:
+            result = self.format(columns, result)
+        output(result, self.getOutputBuffer(), False)
 
     def executeOneStatement(self, sql_type):
         if sql_type == "visual" :
@@ -304,28 +426,39 @@ class Dbext(object):
         result = dbext.exportToSqlInternal(tablename, columns,rows, colTypes)
         output(result,outBuffer)
 
+    def visualStatements(self):
+        profile = self.getDbOption()
+        if not profile:
+            return []
+        try:
+            return splitStatements(MiscUtil.getVisualBlock(), profile["servertype"])
+        except ValueError as reason:
+            print(str(reason))
+            return []
+
     def queryVisualSQL(self):
-        sql = MiscUtil.getVisualBlock()
+        statements = self.visualStatements()
         outBuffer = Dbext.getOutputBuffer()
-        append = False
-        for index,item in enumerate(sql.split(";")):
-            if item.strip() != "" :
-                columns,result = dbext.query(item)
-                if columns :
-                    result = dbext.format(columns,result)
-                if index!=0 :
-                    append = True
-                output(result,outBuffer,append)
+        for index, item in enumerate(statements):
+            columns, result = dbext.query(item)
+            if columns:
+                result = dbext.format(columns, result)
+            output(result, outBuffer, index != 0)
+            if columns is None:
+                break
 
     def queryVisualSQLToJson(self):
-        sql = MiscUtil.getVisualBlock()
+        statements = self.visualStatements()
         outBuffer = Dbext.getOutputBuffer()
-        append = False
-        for index,item in enumerate(sql.split(";")):
-            if item.strip() != "" :
-                columns,result = dbext.query(item)
-                r = [dict((columns[i], value) for i, value in enumerate(row)) for row in result]
-                output(json.dumps(r,indent=4, sort_keys=True,ensure_ascii=False), outBuffer, False)
+        rows = []
+        for item in statements:
+            columns, result = dbext.query(item)
+            if columns is None:
+                print(str(result))
+                break
+            if columns:
+                rows = [dict(zip(columns, row)) for row in result]
+        output(json.dumps(rows, indent=4, sort_keys=True, ensure_ascii=False), outBuffer, False)
 
     def loadConf(self,path):
         confs = []
@@ -354,12 +487,21 @@ class Dbext(object):
 
     def promptTempOption(self):
         print("please input parameter as follows: dbtype,host,user,password,database")
-        vim.command("let b:connection_parameter = input('')")
-        if self.existsConnParameter():
-            params = vim.eval("b:connection_parameter").split(",")
-            if len(params) < 5 :
-                vim.command("unlet b:connection_parameter")
-                print("the parameter your enterd is not correct.")
+        try:
+            choice = vim.Function('input')('')
+        except (KeyboardInterrupt, vim.error):
+            return
+        if isinstance(choice, bytes):
+            choice = choice.decode(vim.eval("&encoding"))
+        params = choice.split(",")
+        if (len(params) != 5 or params[0] not in ("mysql", "mssql", "postgresql")
+                or not params[1] or not params[2]):
+            print("the parameter your enterd is not correct.")
+            return
+        profile = dict(zip(("servertype", "host", "user", "password", "database"), params))
+        self.bindProfile(profile)
+        vim.current.buffer.vars["connection_parameter"] = choice
+        return profile
 
     def getTempProfile(self):
         db_profile = {}
@@ -378,77 +520,72 @@ class Dbext(object):
 
 
     def renderStatusLine(self,db_profile):
-        if db_profile["servertype"] == "sqlite" :
-            strTemplate = r"setl statusline=\ Line:\ %%l/%%L:%%c\ \ File:'%s'\ "
-            strValue = (db_profile["file"],)
-        elif db_profile["servertype"] == "oracle" :
-            strTemplate = r"setl statusline=\ Line:\ %%l/%%L:%%c\ \ Host:'%s'\ \ SID:'%s'"
-            strValue = (db_profile["host"],db_profile["sid"])
-        else :
-            strTemplate = r"setl statusline=\ Line:\ %%l/%%L:%%c\ \ Host:'%s'\ \ Database:'%s'\ Port:'%s'"
-            port="none"
-            if db_profile.get("port") != None:
-                port=db_profile["port"]
-            strValue = (db_profile["host"],self.dbname, port)
-
-        vim.command(strTemplate % strValue )
+        if db_profile["servertype"] == "sqlite":
+            details = "File:'%s'" % db_profile["file"]
+        elif db_profile["servertype"] == "oracle":
+            details = "Host:'%s'  SID:'%s'" % (db_profile["host"], db_profile["sid"])
+        else:
+            details = "Host:'%s'  Database:'%s' Port:'%s'" % (
+                db_profile.get("host", "none"), db_profile.get("database") or "none",
+                db_profile.get("port") or "none")
+        statusline = " Line: %l/%L:%c  " + details.replace("%", "%%")
+        if hasattr(vim, "current") and hasattr(vim.current.window, "options"):
+            vim.current.window.options["statusline"] = statusline
+        else:
+            # Older Vim stubs do not expose window options.
+            literal = statusline.replace("\r", " ").replace("\n", " ").replace("'", "''")
+            vim.command("let &l:statusline = '%s'" % literal)
         vim.command("redraw!")
-        return
 
 
     def promptDbOption(self):
         dbconfs = self.loadConf(os.path.join(VinjaConf.getDataHome(), "db.conf"))
-        if dbconfs == None :
+        return self.selectDbOption(dbconfs)
+
+    def selectDbOption(self, dbconfs):
+        if not dbconfs:
             return
-        for index,item in enumerate(dbconfs):
-            if item["servertype"] == "sqlite" :
-                print(" %s : %s "  % ( str(index) , item["file"] ))
-            elif item["servertype"] == "oracle" :
-                print(" %s : %s %s %s " % (str(index), item["host"].ljust(16),item["sid"].ljust(12),item["user"]))
-            else :
-                print(" %s : %s %s " % (str(index), item["host"].ljust(16),item["con_name"]))
-
-        vim.command("let b:profile_index = input('please enter a selection')")
-        #clear temp connection parameter
-        if self.existsConnParameter() :
-            vim.command("unlet b:connection_parameter")
-
-        db_profile = self.getDbOption()
-        if db_profile == None :  return
-
-        self.dbname="none"
-        if db_profile.get("database") != None:
-            self.dbname=db_profile["database"]
-        self.renderStatusLine(db_profile)
-
-        self.renderStatusLine(db_profile)
-        return
+        for index, item in enumerate(dbconfs):
+            if item["servertype"] == "sqlite":
+                label = item["file"]
+            else:
+                label = "%s %s" % (item.get("host", ""),
+                                    item.get("con_name", item.get("database", item.get("sid", ""))))
+            print(" %s : %s " % (index, label))
+        try:
+            choice = vim.Function('input')('please enter a selection')
+        except (KeyboardInterrupt, vim.error):
+            return
+        if isinstance(choice, bytes):
+            choice = choice.decode(vim.eval("&encoding"))
+        if not re.fullmatch(r"[0-9]+", choice) or int(choice) >= len(dbconfs):
+            return
+        profile = dbconfs[int(choice)]
+        self.bindProfile(profile)
+        vim.current.buffer.vars["profile_index"] = choice
+        return dict(profile)
 
     def getDbOption(self):
+        profile = bound_profiles.get(str(vim.eval("bufnr('%')")))
+        if profile is not None:
+            return dict(profile)
 
         if self.existsConnParameter():
             db_profile = self.getTempProfile()
             return db_profile
 
         dbconfs = self.loadConf(os.path.join(VinjaConf.getDataHome(),"db.conf"))
-        if dbconfs == None : return
-        if (len(dbconfs)==1) :
-            db_profile = dbconfs[0]
-            return db_profile
-
+        if not dbconfs:
+            return
         exists = vim.eval("exists('b:profile_index')")
-        if exists  ==  "1" :
-            selection = vim.eval("b:profile_index")
-            db_profile = dbconfs[int(selection)]
-            return db_profile
-
-        for index,item in enumerate(dbconfs):
-            print(str(index) + ": " + item["host"] + ":  " + item["database"])
-        vim.command("let b:profile_index = input('please enter a selection')")
-        selection = vim.eval("b:profile_index")
-        db_profile = dbconfs[int(selection)]
-
-        return db_profile
+        if exists == "1":
+            selection = str(vim.eval("b:profile_index"))
+            if not re.fullmatch(r"[0-9]+", selection) or int(selection) >= len(dbconfs):
+                return
+            return dbconfs[int(selection)]
+        if len(dbconfs) == 1:
+            return dbconfs[0]
+        return self.selectDbOption(dbconfs)
 
     def createConn(self,profile):
         conn = None
@@ -478,6 +615,9 @@ class Dbext(object):
             db_name = profile.get("database")
             if db_name is not None:
                 config['database'] = db_name
+            for option in ("connection_timeout", "read_timeout", "write_timeout"):
+                if profile.get(option) is not None:
+                    config[option] = int(profile[option])
             conn = mysql.connector.connect(**config)
         elif server_type == "postgresql":
             import psycopg
@@ -488,12 +628,18 @@ class Dbext(object):
                 "password": profile["password"],
                 "dbname": profile.get("database") or "postgres",
             }
-            if profile.get("sslmode") is not None:
-                config["sslmode"] = profile["sslmode"]
+            for option in ("sslmode", "options"):
+                if profile.get(option) is not None:
+                    config[option] = profile[option]
+            if profile.get("connect_timeout") is not None:
+                config["connect_timeout"] = int(profile["connect_timeout"])
             conn = psycopg.connect(**config)
         elif server_type == "sqlite":
             import sqlite3 as sqlite
-            conn = sqlite.connect(profile["file"])
+            config = {}
+            if profile.get("timeout") is not None:
+                config["timeout"] = float(profile["timeout"])
+            conn = sqlite.connect(profile["file"], **config)
 
         return conn
 
@@ -507,7 +653,7 @@ class Dbext(object):
             message = "PostgreSQL does not support USE; select a db.conf profile for the target database."
             return (None, message, []) if returnColType else (None, message)
 
-        bufnum= vim.eval("bufnr('%')")
+        bufnum = str(vim.eval("bufnr('%')"))
         conn = conn_pool.get(bufnum)
         cur = None
         try :
@@ -520,10 +666,6 @@ class Dbext(object):
                 conn = self.createConn(db_profile)
                 conn_pool[bufnum] = conn
                 conn_profiles[bufnum] = dict(db_profile)
-
-            if sql.strip().startswith("use "):
-                self.dbname = sql[4:].strip().replace(";", "")
-                self.renderStatusLine(db_profile)
 
             cur = conn.cursor()
             if params is None:
@@ -540,8 +682,47 @@ class Dbext(object):
                 result = cur.fetchmany(MAX_ROW_COUNT)
             else :
                 result.append("affected " + str(cur.rowcount) + " rows.")
+            if server_type == "mysql":
+                # Closing an unbuffered cursor may read or reject unread results.
+                # Drop the socket instead; never drain an arbitrarily large result.
+                unread = (getattr(conn, "unread_result", False)
+                          or getattr(conn, "_have_next_result", False)
+                          or getattr(conn, "more_results", False)
+                          or (columns and len(result) == MAX_ROW_COUNT))
+                if unread:
+                    cur = None
+                    self.close_buffer(bufnum)
+                    bound_profiles[bufnum] = dict(db_profile)
+                    print("Unread MySQL results discarded after at most %s rows; connection reset to its prior binding. "
+                          "Uncommitted changes may have been rolled back." % MAX_ROW_COUNT)
+                    return (columns, result, colTypes) if returnColType else (columns, result)
+            if server_type in ("mysql", "mssql"):
+                cur.close()
+                cur = None
             conn.commit()
+            if server_type in ("mysql", "mssql"):
+                cur = conn.cursor()
+                cur.execute("SELECT DATABASE()" if server_type == "mysql" else "SELECT DB_NAME()")
+                # Fetch through EOF even for the one-row MySQL metadata result.
+                rows = cur.fetchmany(2)
+                if len(rows) != 1:
+                    raise RuntimeError("Could not determine current database")
+                cur.close()
+                cur = None
+                profile = dict(db_profile, database=rows[0][0])
+                bound_profiles[bufnum] = profile
+                conn_profiles[bufnum] = dict(profile)
+                self.renderStatusLine(profile)
         except Exception as reason:
+            if server_type in ("mysql", "mssql"):
+                if server_type == "mssql" and cur is not None:
+                    try:
+                        cur.close()
+                    except Exception:
+                        pass
+                cur = None
+                self.close_buffer(bufnum)
+                bound_profiles[bufnum] = dict(db_profile)
             if server_type == "postgresql" and conn is not None:
                 try:
                     conn.rollback()
@@ -584,7 +765,7 @@ class Dbext(object):
         if profile and profile["servertype"] == "postgresql":
             from psycopg import sql as pgsql
             from psycopg.types.json import Jsonb
-            conn = conn_pool.get(vim.eval("bufnr('%')"))
+            conn = conn_pool.get(str(vim.eval("bufnr('%')")))
             names = pgsql.SQL(", ").join(pgsql.Identifier(column) for column in columns)
             statements = []
             for row in rows:
@@ -608,6 +789,8 @@ class Dbext(object):
         pass
 
     def format(self,columns,rows):
+        columns = [self.convertForDis(str(column).replace("\n", "\\n").replace("\r", "\\r"))
+                   for column in columns]
         result = []
         maxlens = []
         for column in columns :
@@ -641,12 +824,16 @@ class Dbext(object):
         return result
 
     def exit(self):
-        bufnum= vim.eval("bufnr('%')")
+        bufnum = Dbext.outputKey()
         bufname = "VinjaView_dbext%s" %(bufnum)
         vim.command("bw! %s" %bufname)
         dbext = None
 
 class SzDbCompletion(object):
+
+    _sqliteIdentifier = r'(?:"(?:[^"]|"")+"|`(?:[^`]|``)+`|\[[^\]]+\]|[^\s.,;"`\[\]]+)'
+    _mysqlIdentifier = r'(?:`(?:[^`]|``)+`|[^\s.,;\x27"`\[\]]+)'
+    _postgresIdentifier = r'(?:"(?:[^"]|"")+"|[^\s.,;\x27"`\[\]]+)'
 
     @staticmethod
     def completion(findstart,base):
@@ -654,24 +841,24 @@ class SzDbCompletion(object):
             (row,col) = vim.current.window.cursor
             line = vim.current.buffer[row-1]
 
-            index = 0
-            for i in range(col-1,-1, -1):
-                char = line[i]
-                if char in " ;,.'()" :
-                    index = i + 1
-                    break
-
+            index, _, _ = SzDbCompletion.completionToken(line[:col])
             cmd = "let g:SzCompletionIndex = %s" %str(index)
         else:
             result = SzDbCompletion.getCompleList(base)
-            liststr = "['" + "','".join(item.replace("'", "''") for item in result) + "']"
+            if hasattr(vim, "vars"):
+                vim.vars["SzCompletionResult"] = result
+                return
+            # Compatibility for legacy Vim test stubs without vim.vars.
+            liststr = "[" + ",".join("'" + item.replace("'", "''").replace("\n", "\\n").replace("\r", "\\r")
+                                     + "'" for item in result) + "]"
             cmd = "let g:SzCompletionResult = %s" % liststr
         vim.command(cmd)
 
     @staticmethod
     def getCompleList(base):
         (currentCurPos,sql,valueExp,parentContext) = SzDbCompletion.getContextInfo()
-        tableDefStartPos = sql.find("from")
+        fromMatch = re.search(r"\bfrom\b", sql, flags=re.IGNORECASE)
+        tableDefStartPos = fromMatch.start() if fromMatch else -1
         match = re.search(r"(\bwhere\b)|(\bgroup\b)|(\border\b)",sql,flags=re.IGNORECASE)
         if (match) :
             tableDefEndPos = match.start()
@@ -696,16 +883,30 @@ class SzDbCompletion(object):
 
         completeList = []
         if completeType == "column":
-            fromClause = sql[tableDefStartPos + 4 : tableDefEndPos].split(",")
+            fromText = sql[tableDefStartPos + 4 : tableDefEndPos]
+            profile = dbext.getDbOption()
+            engine = profile.get("servertype") if profile else None
+            quoted_identifiers = engine in ("sqlite", "mysql", "postgresql")
+            if quoted_identifiers:
+                identifier = getattr(SzDbCompletion, "_" + engine.replace("postgresql", "postgres") + "Identifier")
+                tablePattern = identifier + r'(?:\s*\.\s*' + identifier + r')?'
+                fromClause = re.findall(
+                    r'(?:^|,)\s*(' + tablePattern + r')(?:\s+(?:AS\s+)?(' + identifier + r'))?',
+                    fromText, re.IGNORECASE)
+            else:
+                fromClause = fromText.split(",")
             tables = []
             contextTable = None
             for item in fromClause:
                 alias = ""
-                tableDef = item.strip()
-                spaceIndex = tableDef.find(" ")
-                if spaceIndex > -1 :
-                    alias = tableDef[spaceIndex + 1 :].strip()
-                    tableDef = tableDef[0:spaceIndex]
+                if quoted_identifiers:
+                    tableDef, alias = item
+                else:
+                    tableDef = item.strip()
+                    spaceIndex = tableDef.find(" ")
+                    if spaceIndex > -1 :
+                        alias = tableDef[spaceIndex + 1 :].strip()
+                        tableDef = tableDef[0:spaceIndex]
                 if parentContext :
                     if tableDef == parentContext or alias == parentContext:
                         contextTable = tableDef
@@ -733,8 +934,21 @@ class SzDbCompletion(object):
                         completeList.append(item)
             return completeList
 
-        result = SzDbCompletion.filterList(completeList,base)
-        return result
+        profile = dbext.getDbOption()
+        if profile and profile["servertype"] in ("sqlite", "postgresql", "mysql"):
+            def raw_name(name):
+                if len(name) > 1 and name[0] in ('"', '`') and name[-1] == name[0]:
+                    return name[1:-1].replace(name[0] * 2, name[0])
+                return name
+            prefix = base
+            if prefix[:1] in ('"', '`'):
+                delimiter = prefix[0]
+                prefix = prefix[1:]
+                if prefix.endswith(delimiter):
+                    prefix = prefix[:-1]
+                prefix = prefix.replace(delimiter * 2, delimiter)
+            return [item for item in completeList if raw_name(item).casefold().startswith(prefix.casefold())]
+        return SzDbCompletion.filterList(completeList,base)
 
     @staticmethod
     def filterList(srcList,exp):
@@ -747,6 +961,16 @@ class SzDbCompletion(object):
         if result == [] :
             result = difflib.get_close_matches(exp, srcList)
         return result
+
+    @staticmethod
+    def sqliteIdentifierParts(name, server_type="sqlite"):
+        identifier = (SzDbCompletion._mysqlIdentifier if server_type == "mysql"
+                      else SzDbCompletion._sqliteIdentifier)
+        if not re.fullmatch(identifier + r'(?:\s*\.\s*' + identifier + r')?', name.strip()):
+            return []
+        parts = re.findall(identifier, name.strip())
+        return [part[1:-1].replace(part[0] * 2, part[0])
+                if part[0] in ('"', '`', '[') else part for part in parts]
 
     @staticmethod
     def getColumnList(tableList):
@@ -764,6 +988,33 @@ class SzDbCompletion(object):
                 ORDER BY t.position, a.attnum
             """, params=(tableList,))
             return list(dict.fromkeys(row[0] for row in rows)) if columns else []
+        if server_type == "sqlite":
+            result = []
+            for table in tableList:
+                parts = SzDbCompletion.sqliteIdentifierParts(table)
+                if not parts:
+                    continue
+                schema = parts[0] if len(parts) == 2 else None
+                columns, rows = dbext.query(
+                    "SELECT name FROM pragma_table_info(?, ?) ORDER BY cid",
+                    params=(parts[-1], schema))
+                if columns:
+                    result.extend('"' + row[0].replace('"', '""') + '"' for row in rows)
+            return list(dict.fromkeys(result))
+        if server_type == "mysql":
+            conditions, params = [], []
+            for table in tableList:
+                parts = SzDbCompletion.sqliteIdentifierParts(table, "mysql")
+                if not parts:
+                    continue
+                conditions.append("(table_name = %s AND table_schema = COALESCE(%s, DATABASE()))")
+                params.extend((parts[-1], parts[0] if len(parts) == 2 else db_profile.get("database")))
+            if not conditions:
+                return []
+            columns, rows = dbext.query(
+                "SELECT column_name FROM information_schema.columns WHERE " + " OR ".join(conditions)
+                + " ORDER BY ordinal_position", params=tuple(params))
+            return list(dict.fromkeys('`' + row[0].replace('`', '``') + '`' for row in rows)) if columns else []
         schema = db_profile["user"]
 
         if server_type == "oracle":
@@ -780,18 +1031,6 @@ class SzDbCompletion(object):
             sql = """select column_name, data_type,  character_maximum_length , is_nullable
                           from information_schema.columns
                           WHERE table_schema+'.'+table_name in (%s) """ % tableCon
-        elif server_type == "mysql":
-            tableCon = "','".join(tableList)
-            tableCon = "'%s'" % tableCon
-            conditions = []
-            for tableName in tableList :
-                if tableName.find(".") > -1: 
-                    schema, tableName = tableName.split(".")
-                    conditions.append("( table_name = '%s' and table_schema = '%s' )" % ( tableName.upper(),schema.upper()) )
-                else :
-                    conditions.append("( table_name = '%s' )" %  tableName.upper())
-            conditionStr = " or ".join(conditions)
-            sql = " SELECT lower(COLUMN_NAME) FROM information_schema.columns WHERE %s " % conditionStr
 
         tmpcolumns,result = dbext.query(sql)
         columns = []
@@ -804,12 +1043,27 @@ class SzDbCompletion(object):
         db_profile = dbext.getDbOption()
         if db_profile == None :  return []
         server_type = db_profile["servertype"]
+        if server_type == "sqlite":
+            parts = SzDbCompletion.sqliteIdentifierParts(schema)
+            if len(parts) != 1:
+                return []
+            schema = '"' + parts[0].replace('"', '""') + '"'
+            columns, rows = dbext.query(
+                "SELECT name FROM %s.sqlite_master WHERE type IN (?, ?) ORDER BY name" % schema,
+                params=("table", "view"))
+            return ['"' + row[0].replace('"', '""') + '"' for row in rows] if columns else []
         if server_type == "oracle":
             sql = "select lower(table_name) from all_tables where owner = '%s'" % schema.upper()
         elif server_type == "mssql":
             sql = "SELECT lower(name) FROM sysobjects where type = 'U' "
         elif server_type == "mysql":
-            sql = "select lower(table_name) from information_schema.tables where table_schema ='%s'" % schema
+            parts = SzDbCompletion.sqliteIdentifierParts(schema, "mysql")
+            if len(parts) != 1:
+                return []
+            columns, rows = dbext.query(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = %s ORDER BY table_name",
+                params=(parts[0],))
+            return ['`' + row[0].replace('`', '``') + '`' for row in rows] if columns else []
         elif server_type == "postgresql":
             columns, rows = dbext.query("""
                 SELECT quote_ident(table_name) FROM information_schema.tables
@@ -827,46 +1081,49 @@ class SzDbCompletion(object):
 
 
     @staticmethod
+    def completionToken(text):
+        start = component = index = 0
+        quote = None
+        while index < len(text):
+            char = text[index]
+            if quote:
+                if char == quote:
+                    if quote != "]" and text[index + 1:index + 2] == quote:
+                        index += 1
+                    else:
+                        quote = None
+            elif char in "\"`['":
+                quote = "]" if char == "[" else char
+            elif char.isspace() or char in ";,()":
+                start = component = index + 1
+            elif char == ".":
+                component = index + 1
+            index += 1
+        parent = text[start:component - 1] if component > start else None
+        return component, parent, quote == "'"
+
+    @staticmethod
     def getContextInfo():
         (row,col) = vim.current.window.cursor
         buffer = vim.current.buffer
-        startRow = 0
-        endRow = len(buffer)
-
-        for i in range(row-1,-1, -1):
-            if buffer[i].strip() == "" or buffer[i].endswith(";") :
-                startRow = i + 1
+        sql = "\n".join(buffer)
+        currentCurPos = sum(len(line) + 1 for line in buffer[:row - 1]) + col
+        profile = dbext.getDbOption()
+        try:
+            statements = splitStatements(sql, profile["servertype"] if profile else "sqlite")
+        except ValueError:
+            statements = []
+        offset = 0
+        for statement in statements:
+            start = sql.find(statement, offset)
+            end = start + len(statement)
+            if start <= currentCurPos <= end:
+                sql = statement
+                currentCurPos -= start
                 break
+            offset = end + 1
 
-        for i in range(row,endRow):
-            if buffer[i].strip() == "" or buffer[i].endswith(";") :
-                endRow = i
-                break
-
-        if endRow == 1 :
-            sql = buffer[0]
-        else :
-            sql = " ".join(buffer[startRow:endRow])
-
-        currentCurPos = 0
-        for i in range(startRow, row-1):
-            print(currentCurPos , len(buffer[i]), i)
-            currentCurPos = currentCurPos + len(buffer[i])
-        currentCurPos = col + currentCurPos
-
-        currentLine = buffer[row-1][0:col]
-        if currentLine.find(" ") > -1 :
-            lastToken = currentLine[currentLine.rfind(" ") + 1 : ]
-        else :
-            lastToken = currentLine
-
-        valueExp = False
-        if lastToken.find("'") > -1 :
-            valueExp = True
-
-        parentContext = None
-        if lastToken.find(".") > -1 :
-            parentContext = lastToken[0:lastToken.rfind(".")]
+        _, parentContext, valueExp = SzDbCompletion.completionToken(buffer[row-1][0:col])
 
         return currentCurPos, sql, valueExp, parentContext
 

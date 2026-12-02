@@ -147,3 +147,35 @@ unchanged edit flags, MRU history, failed edits, Enter/preview/split/tab focus,
 tree cursor preservation, directory toggles, and unloading/reopening files.
 The system test uses the same Vim prerequisites and environment overrides above.
 Fixtures live under `/tmp`; no secrets or user configuration are needed.
+
+Run the database navigator and Dbext regressions with:
+
+```sh
+python3 -m unittest discover -s vinja/test -p 'test_db*.py' -v
+```
+
+`test_db_catalog.py`, `test_dbext_context.py`, and `test_dbtree.py` cover lazy
+metadata, literal identifiers, bounded previews, errors/retries, SQLite read-only
+catalog access, absolute file identity, profile switching/cancellation, per-buffer
+connection isolation, completion, safe visual statement splitting, and cleanup.
+SQLite fixtures are real temporary databases; MySQL/PostgreSQL catalog and session
+behavior is mocked, not validated against live servers. No secrets or `.env` are
+needed. MySQL DbTree runtime requires `mysql-connector-python>=9.2` for socket
+timeouts; the mocked tests do not require that driver.
+
+Use `-p 'test_dbtree.py' -k VimDbTreeSystem` for the real headless Vim/SQLite
+workflow, or `-k TreeTests` for model tests. The system case checks :DbTree,
+ProjectTree coexistence, database binding, SQL preservation, original buffer
+options, prepared queries versus explicit previews, descriptions, panel reopening,
+tab isolation, stale targets, and buffer/connection cleanup. It uses the same Vim
+prerequisites and `VINJA_TEST_VIM`/`VINJA_TEST_PYTHON_DLL` overrides above. All test
+homes and writable fixtures live under `/tmp`.
+
+Review regressions additionally cover copied panels rejecting foreign-tab actions,
+reused non-SQL targets retaining their options, physical multiline identifiers and
+headers in real Vim, right-side SQL window reuse without extra horizontal splits,
+preservation of hidden SQL buffers, shared per-tab result panel reuse/reopening
+and cross-tab isolation, and parseable multi-statement JSON output. Dbext tests cover
+quoted MySQL metadata parameters, raw-prefix completion, engine-specific statement
+splitting (including executable comments), and bounded result disposal. MySQL/MSSQL
+cursor and unread-result semantics use explicit fakes, not live database servers.
