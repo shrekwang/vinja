@@ -7,6 +7,7 @@ import difflib
 import json
 
 conn_pool = {}
+conn_profiles = {}
 
 MAX_ROW_COUNT = 5000
 
@@ -27,6 +28,8 @@ class QueryUtil(object):
                 and name not in ('master','tempdb','model','msdb') """
         elif server_type == "mysql":
             sql = " show databases "
+        elif server_type == "postgresql":
+            sql = "SELECT datname FROM pg_database WHERE NOT datistemplate AND datallowconn ORDER BY datname"
 
         columns,result = dbext.query(sql)
 
@@ -49,6 +52,22 @@ class QueryUtil(object):
 
     @staticmethod
     def getAllTables():
+        profile = dbext.getDbOption()
+        if profile and profile["servertype"] == "postgresql":
+            columns, rows = dbext.query("""
+                SELECT quote_ident(c.relname) AS name
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f')
+                  AND pg_table_is_visible(c.oid)
+                  AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+                  AND n.nspname !~ '^pg_toast'
+                UNION
+                SELECT quote_ident(schema_name) FROM information_schema.schemata
+                WHERE schema_name NOT IN ('pg_catalog', 'information_schema')
+                  AND schema_name !~ '^pg_toast'
+                ORDER BY name
+            """)
+            return [row[0] for row in rows] if columns else []
         name = ""
         columns , result = QueryUtil.queryTablesByName(name)
         tableList = []
@@ -80,6 +99,15 @@ class QueryUtil(object):
         elif server_type == "mysql":
             sql = """ SELECT table_name FROM INFORMATION_SCHEMA.TABLES
             where table_name like '%%%s%%' and table_schema='%s' """ % (name, dbext.dbname)
+        elif server_type == "postgresql":
+            return dbext.query("""
+                SELECT quote_ident(table_schema) || '.' || quote_ident(table_name) AS table_name
+                FROM information_schema.tables
+                WHERE table_schema NOT IN ('pg_catalog', 'information_schema')
+                  AND table_schema !~ '^pg_toast'
+                  AND table_name ILIKE %s
+                ORDER BY table_schema, table_name
+            """, params=("%" + name + "%",))
         elif server_type == "sqlite":
             sql = """ SELECT name AS table_name FROM sqlite_master
                 WHERE type = 'table' AND name LIKE '%%%s%%' ORDER BY name """ % name.replace("'", "''")
@@ -125,6 +153,20 @@ class QueryUtil(object):
             output(result,outBuffer,False)
             return
 
+        elif server_type == "postgresql":
+            columns, result = dbext.query("""
+                SELECT attname AS column_name,
+                       format_type(atttypid, atttypmod) AS data_type,
+                       NOT attnotnull AS is_nullable,
+                       pg_get_expr(d.adbin, d.adrelid) AS column_default
+                FROM pg_attribute a
+                LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+                WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped
+                ORDER BY a.attnum
+            """, params=(name,))
+            output(dbext.format(columns, result) if columns else result, outBuffer)
+            return
+
         append = False
         for index,item in enumerate(sql.split(";")):
             if item.strip() != "" :
@@ -144,6 +186,26 @@ class QueryUtil(object):
         name = MiscUtil.getVisualBlock()
         outBuffer = Dbext.getOutputBuffer()
         server_type = db_profile["servertype"]
+
+        if server_type == "postgresql":
+            columns, rows = dbext.query("""
+                SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname)
+                FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.oid = to_regclass(%s)
+            """, params=(name,))
+            if not columns or not rows:
+                output(rows if not columns else "Table not found: " + name, outBuffer)
+                return
+            name = rows[0][0]
+            columns, rows, colTypes = dbext.query("SELECT * FROM %s LIMIT 1" % name, returnColType=True)
+            if not columns:
+                output(rows, outBuffer)
+                return
+            insertSql = dbext.exportToSqlInternal(name, columns, rows or [(None,) * len(columns)], colTypes)[0]
+            from psycopg import sql as pgsql
+            assignments = ", ".join(pgsql.Identifier(column).as_string() + " = %s" for column in columns)
+            output(insertSql + "\nupdate %s set %s where <condition>;" % (name, assignments), outBuffer)
+            return
 
         col_names = []
         values =[] 
@@ -227,11 +289,18 @@ class Dbext(object):
         outBuffer = Dbext.getOutputBuffer()
         tablename = "xxxx"
         reobj = re.compile(r".*(?<=from) (\w+).*", re.IGNORECASE)
+        profile = self.getDbOption()
+        if profile and profile["servertype"] == "postgresql":
+            identifier = r'(?:"(?:[^"]|"")+"|[a-zA-Z_][\w$]*)'
+            reobj = re.compile(r'\bfrom\s+(' + identifier + r'(?:\s*\.\s*' + identifier + r')?)', re.IGNORECASE)
         match = reobj.search(sql)
         if match : 
             tablename = match.group(1)
 
         columns,rows, colTypes = dbext.query(sql, returnColType=True)
+        if not columns:
+            output(rows, outBuffer)
+            return
         result = dbext.exportToSqlInternal(tablename, columns,rows, colTypes)
         output(result,outBuffer)
 
@@ -410,55 +479,81 @@ class Dbext(object):
             if db_name is not None:
                 config['database'] = db_name
             conn = mysql.connector.connect(**config)
+        elif server_type == "postgresql":
+            import psycopg
+            config = {
+                "host": profile["host"],
+                "port": int(profile.get("port", 5432)),
+                "user": profile["user"],
+                "password": profile["password"],
+                "dbname": profile.get("database") or "postgres",
+            }
+            if profile.get("sslmode") is not None:
+                config["sslmode"] = profile["sslmode"]
+            conn = psycopg.connect(**config)
         elif server_type == "sqlite":
             import sqlite3 as sqlite
             conn = sqlite.connect(profile["file"])
 
         return conn
 
-    def query(self, sql, returnColType = False):
+    def query(self, sql, returnColType = False, params = None):
 
         db_profile = self.getDbOption()
-        if db_profile == None :  return (None,"")
+        if db_profile == None :
+            return (None, "", []) if returnColType else (None, "")
+        server_type = db_profile["servertype"]
+        if server_type == "postgresql" and re.match(r"^\s*use\s+", sql, re.IGNORECASE):
+            message = "PostgreSQL does not support USE; select a db.conf profile for the target database."
+            return (None, message, []) if returnColType else (None, message)
 
-        global conn_pool
         bufnum= vim.eval("bufnr('%')")
-        conn = self.createConn(db_profile)
-
         conn = conn_pool.get(bufnum)
-        if conn == None :
-            conn = self.createConn(db_profile)
-            conn_pool[bufnum] = conn
-
-        if sql.strip().startswith("use "):
-            self.dbname = sql[4:].strip().replace(";","")
-            self.renderStatusLine(db_profile)
-
         cur = None
         try :
-            cur = conn.cursor()
-            cur.execute(sql)
-        except Exception as reason:
-            if cur : 
-                cur.close()
-            server_type = db_profile["servertype"]
-            if server_type == "mssql" :
-                return (None,str(reason[1]))
-            else :
-                return (None,str(reason))
-        columns = []
-        result = []
-        colTypes = [] 
-        if cur.description:
-            for desc in cur.description:
-                columns.append(desc[0])
-                colTypes.append(desc[1])
-            result = cur.fetchmany(MAX_ROW_COUNT)
-        else :
-            result.append("affected " + str(cur.rowcount) + " rows.")
+            if conn is not None and conn_profiles.get(bufnum) != db_profile:
+                conn.close()
+                conn_pool.pop(bufnum, None)
+                conn_profiles.pop(bufnum, None)
+                conn = None
+            if conn is None:
+                conn = self.createConn(db_profile)
+                conn_pool[bufnum] = conn
+                conn_profiles[bufnum] = dict(db_profile)
 
-        conn.commit()
-        cur.close()
+            if sql.strip().startswith("use "):
+                self.dbname = sql[4:].strip().replace(";", "")
+                self.renderStatusLine(db_profile)
+
+            cur = conn.cursor()
+            if params is None:
+                cur.execute(sql)
+            else:
+                cur.execute(sql, params)
+            columns = []
+            result = []
+            colTypes = []
+            if cur.description:
+                for desc in cur.description:
+                    columns.append(desc[0])
+                    colTypes.append(desc[1])
+                result = cur.fetchmany(MAX_ROW_COUNT)
+            else :
+                result.append("affected " + str(cur.rowcount) + " rows.")
+            conn.commit()
+        except Exception as reason:
+            if server_type == "postgresql" and conn is not None:
+                try:
+                    conn.rollback()
+                except Exception:
+                    conn_pool.pop(bufnum, None)
+                    conn_profiles.pop(bufnum, None)
+                    conn.close()
+            message = str(reason.args[1]) if server_type == "mssql" and len(reason.args) > 1 else str(reason)
+            return (None, message, []) if returnColType else (None, message)
+        finally:
+            if cur is not None:
+                cur.close()
         if returnColType :
             return columns,result , colTypes
         else :
@@ -485,6 +580,20 @@ class Dbext(object):
         return r
 
     def exportToSqlInternal(self,tablename,columns,rows, colTypes):
+        profile = self.getDbOption()
+        if profile and profile["servertype"] == "postgresql":
+            from psycopg import sql as pgsql
+            from psycopg.types.json import Jsonb
+            conn = conn_pool.get(vim.eval("bufnr('%')"))
+            names = pgsql.SQL(", ").join(pgsql.Identifier(column) for column in columns)
+            statements = []
+            for row in rows:
+                values = pgsql.SQL(", ").join(
+                    pgsql.Literal(Jsonb(value) if value is not None and colTypes[index] in (114, 3802) else value)
+                    for index, value in enumerate(row))
+                statements.append(pgsql.SQL("insert into {} ({}) values ({});\n").format(
+                    pgsql.SQL(tablename), names, values).as_string(conn))
+            return statements
         columns = ["`"+v+"`" for v in columns]
         col_str =  self.chunkStr(columns, 15, ",", "    ")
         sqls = []
@@ -555,7 +664,7 @@ class SzDbCompletion(object):
             cmd = "let g:SzCompletionIndex = %s" %str(index)
         else:
             result = SzDbCompletion.getCompleList(base)
-            liststr = "['" + "','".join(result) + "']"
+            liststr = "['" + "','".join(item.replace("'", "''") for item in result) + "']"
             cmd = "let g:SzCompletionResult = %s" % liststr
         vim.command(cmd)
 
@@ -644,6 +753,17 @@ class SzDbCompletion(object):
         db_profile = dbext.getDbOption()
         if db_profile == None :  return []
         server_type = db_profile["servertype"]
+        if server_type == "postgresql":
+            if not tableList:
+                return []
+            columns, rows = dbext.query("""
+                SELECT quote_ident(a.attname)
+                FROM unnest(%s::text[]) WITH ORDINALITY AS t(name, position)
+                JOIN pg_attribute a ON a.attrelid = to_regclass(t.name)
+                WHERE a.attnum > 0 AND NOT a.attisdropped
+                ORDER BY t.position, a.attnum
+            """, params=(tableList,))
+            return list(dict.fromkeys(row[0] for row in rows)) if columns else []
         schema = db_profile["user"]
 
         if server_type == "oracle":
@@ -690,6 +810,13 @@ class SzDbCompletion(object):
             sql = "SELECT lower(name) FROM sysobjects where type = 'U' "
         elif server_type == "mysql":
             sql = "select lower(table_name) from information_schema.tables where table_schema ='%s'" % schema
+        elif server_type == "postgresql":
+            columns, rows = dbext.query("""
+                SELECT quote_ident(table_name) FROM information_schema.tables
+                WHERE table_schema = (parse_ident(%s))[1]
+                ORDER BY table_name
+            """, params=(schema,))
+            return [row[0] for row in rows] if columns else []
 
         tmpcolumns,result = dbext.query(sql)
         tables = []

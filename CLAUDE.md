@@ -14,6 +14,19 @@ calls. They cover rendered table listings, name filtering, quoted names, and
 empty matches. They require only the Python standard library; no configuration,
 secrets, or external database are needed.
 
+Run the PostgreSQL Dbext regressions with:
+
+```sh
+python3 -m unittest discover -s vinja/test -p 'test_dbext_postgresql.py' -v
+```
+
+These tests stub Vim and the database connection to cover connection options,
+connection reuse/profile switching, query results, rollback after execution/fetch/
+commit errors, metadata queries, quoted identifiers, completion, and SQL generation.
+Export tests use real Psycopg 3 SQL adaptation (install `psycopg[binary]`); they skip
+explicitly if it is unavailable. No running database, secrets, or `.env` are needed.
+These tests do not validate catalog queries against a live PostgreSQL server.
+
 Run the saved project-tree root tests from the repository root:
 
 ```sh
